@@ -8,6 +8,7 @@ import copy
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from torchao.prototype.gptq import (
@@ -15,8 +16,15 @@ from torchao.prototype.gptq import (
     gptq_quantize,
 )
 from torchao.prototype.gptq.observer import GPTQObserverTensor
+from torchao.prototype.mx_formats.inference_workflow import (
+    MXDynamicActivationMXWeightConfig,
+)
+
+# MXFP8 imports
+from torchao.prototype.mx_formats.mx_tensor import MXTensor
 from torchao.quantization import Int4WeightOnlyConfig, Int8WeightOnlyConfig, quantize_
 from torchao.quantization.granularity import PerRow
+from torchao.quantization.quantize_.common import KernelPreference
 from torchao.utils import _is_mslk_available
 
 
@@ -565,6 +573,96 @@ class TestGPTQFlow:
             assert sqnr_gptq > 25, f"GPTQ SQNR: {sqnr_gptq} is too low"
         elif isinstance(base_config, Int8WeightOnlyConfig):
             assert sqnr_gptq > 30, f"GPTQ SQNR: {sqnr_gptq} is too low"
+        assert sqnr_gptq > sqnr_rtn, (
+            f"GPTQ SQNR: {sqnr_gptq} is not better than RTN SQNR: {sqnr_rtn}"
+        )
+
+
+class TestGPTQMXFP8:
+    """Test suite for MXFP8 GPTQ support."""
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA available")
+    def test_mxfp8_gptq_sqnr(self):
+        """End-to-end SQNR test: GPTQ should produce better quality than RTN.
+
+        Compares the output SQNR (Signal-to-Quantization-Noise Ratio) of:
+        - GPTQ: Hessian-aware quantization with error propagation
+        - RTN: Naive round-to-nearest quantization (using MXTensor.to_mx directly)
+
+        Since MXTensor weight-only dispatch is not yet available, we dequantize
+        the quantized weights back to bfloat16 before running the forward pass.
+        This isolates the weight quantization quality comparison.
+        """
+        torch.manual_seed(43)
+
+        # Use dimensions divisible by block_size=32
+        model = ToyLinearModel(m=512, n=2048, k=1024).cuda().to(torch.bfloat16)
+
+        # Create calibration and test inputs
+        calibration_inputs = [
+            torch.randn(4, 512, dtype=torch.bfloat16, device="cuda") for _ in range(10)
+        ]
+        test_input = calibration_inputs[0]
+
+        # Get baseline output (full precision)
+        out = model(test_input)
+
+        # Make copies for comparison
+        model_rtn = copy.deepcopy(model)
+        model_gptq = copy.deepcopy(model)
+
+        # --- RTN baseline ---
+        # Apply naive MX quantization (to_mx) and dequantize back to bfloat16
+        for module in model_rtn.modules():
+            if isinstance(module, nn.Linear):
+                w = module.weight.data
+                mx_tensor = MXTensor.to_mx(
+                    w,
+                    elem_dtype=torch.float8_e4m3fn,
+                    block_size=32,
+                )
+                dequantized = mx_tensor.dequantize(output_dtype=torch.bfloat16)
+                module.weight = nn.Parameter(dequantized, requires_grad=False)
+        out_rtn = model_rtn(test_input)
+
+        # --- GPTQ ---
+        base_config = MXDynamicActivationMXWeightConfig(
+            activation_dtype=torch.float8_e4m3fn,
+            weight_dtype=torch.float8_e4m3fn,
+            kernel_preference=KernelPreference.AUTO,
+        )
+        # Phase 1: Observe
+        observe_config = GPTQConfig(step="observe", base_config=base_config)
+        quantize_(model_gptq, observe_config)
+
+        # Run calibration
+        for inp in calibration_inputs:
+            model_gptq(inp)
+
+        # Phase 2: Convert
+        convert_config = GPTQConfig(step="convert", base_config=base_config)
+        quantize_(model_gptq, convert_config)
+
+        # Dequantize MXTensor weights back to bfloat16 for forward pass
+        for module in model_gptq.modules():
+            if isinstance(module, nn.Linear):
+                assert isinstance(module.weight, MXTensor), (
+                    f"Expected MXTensor weight after GPTQ convert, got {type(module.weight)}"
+                )
+                dequantized = module.weight.dequantize(output_dtype=torch.bfloat16)
+                module.weight = nn.Parameter(dequantized, requires_grad=False)
+        out_gptq = model_gptq(test_input)
+
+        # Compare using SQNR
+        from torchao.quantization.utils import compute_error
+
+        sqnr_rtn = compute_error(out_rtn, out)
+        sqnr_gptq = compute_error(out_gptq, out)
+
+        print(f"MXFP8 GPTQ SQNR: {sqnr_gptq}, RTN SQNR: {sqnr_rtn}")
+
+        # MXFP8 has good precision (8-bit float), so SQNR should be high
+        assert sqnr_gptq > 25, f"MXFP8 GPTQ SQNR: {sqnr_gptq} is too low"
         assert sqnr_gptq > sqnr_rtn, (
             f"GPTQ SQNR: {sqnr_gptq} is not better than RTN SQNR: {sqnr_rtn}"
         )

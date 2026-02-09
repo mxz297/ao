@@ -19,6 +19,19 @@ except:
     pack_int4 = None
 
 from torchao.core.config import AOBaseConfig
+from torchao.prototype.mx_formats.constants import (
+    F8E4M3_MAX,
+    F8E5M2_MAX,
+)
+from torchao.prototype.mx_formats.inference_workflow import (
+    MXDynamicActivationMXWeightConfig,
+    QuantizeTensorToMXKwargs,
+)
+from torchao.prototype.mx_formats.mx_tensor import (
+    MXTensor,
+    get_fp_scale,
+    to_mx,
+)
 from torchao.quantization import Int4Tensor, Int8Tensor
 from torchao.quantization.granularity import PerRow
 from torchao.quantization.quant_api import (
@@ -34,6 +47,7 @@ from .observer import GPTQObserverTensor
 CONFIG_TO_TORCHAO_BASE_TENSOR = {
     Int4WeightOnlyConfig: Int4Tensor,
     Int8WeightOnlyConfig: Int8Tensor,
+    MXDynamicActivationMXWeightConfig: MXTensor,
 }
 
 
@@ -242,6 +256,16 @@ def gptq_quantize(H: torch.Tensor, W: torch.Tensor, config: GPTQConfig):
         block_size = get_block_size(W.shape, base_config.granularity)
         block_size = list(block_size)
         group_size = block_size[-1]
+    elif isinstance(base_config, MXDynamicActivationMXWeightConfig):
+        group_size = base_config.block_size
+        block_size = [1, group_size]
+        mx_elem_dtype = base_config.weight_dtype
+        if mx_elem_dtype == torch.float8_e4m3fn:
+            mx_max_pos = F8E4M3_MAX
+        elif mx_elem_dtype == torch.float8_e5m2:
+            mx_max_pos = F8E5M2_MAX
+        else:
+            raise ValueError(f"Unsupported MX element dtype: {mx_elem_dtype}")
 
     assert group_size > 0
 
@@ -295,6 +319,21 @@ def gptq_quantize(H: torch.Tensor, W: torch.Tensor, config: GPTQConfig):
                         ],
                         base_config.granularity,
                     )
+                elif isinstance(base_config, MXDynamicActivationMXWeightConfig):
+                    # Compute MX scale for this group of columns
+                    group_data = W_quantize_block[
+                        :, group_start - block_start : group_end - block_start
+                    ]
+                    # to_mx expects last dim divisible by block_size and contiguous
+                    mx_scale_e8m0, _ = to_mx(
+                        group_data.contiguous(),
+                        mx_elem_dtype,
+                        group_size,
+                    )
+                    # mx_scale_e8m0 shape: (out_features, 1) -> get fp scale as (out_features, 1)
+                    mx_scale_fp = get_fp_scale(mx_scale_e8m0)
+                    if mx_scale_fp.dim() == 1:
+                        mx_scale_fp = mx_scale_fp.unsqueeze(-1)
 
             # Quantize each column and propagate errors to subsequent columns
             for i in range(group_start - block_start, group_end - block_start):
@@ -311,6 +350,13 @@ def gptq_quantize(H: torch.Tensor, W: torch.Tensor, config: GPTQConfig):
                         scale=quantized_tensor.scale,
                     )
                     dq = q.dequantize(output_dtype=torch.float)
+                elif isinstance(base_config, MXDynamicActivationMXWeightConfig):
+                    # Quantize column using precomputed MX scale:
+                    # scale down, clamp to fp8 range, cast to fp8, then dequantize
+                    w_scaled = w / mx_scale_fp
+                    w_clamped = torch.clamp(w_scaled, -mx_max_pos, mx_max_pos)
+                    q = w_clamped.to(mx_elem_dtype)
+                    dq = q.to(torch.float) * mx_scale_fp
 
                 err1 = (w - dq) / Hinv_quantize_block[i, i]
                 W_quantize_block[:, i:] -= err1.matmul(
@@ -340,7 +386,30 @@ def gptq_quantize(H: torch.Tensor, W: torch.Tensor, config: GPTQConfig):
         result = Int8Tensor.from_hp(
             W, granularity=base_config.granularity, scale=quantized_tensor.scale
         )
+    elif isinstance(base_config, MXDynamicActivationMXWeightConfig):
+        weight = W
 
+        assert weight.dtype == torch.bfloat16, (
+            f"Only supporting bf16 out dtype for now, got {weight.dtype}"
+        )
+        act_quant_kwargs = QuantizeTensorToMXKwargs(
+            elem_dtype=base_config.activation_dtype,
+            block_size=base_config.block_size,
+            kernel_preference=base_config.kernel_preference,
+            is_swizzled_scales=True,
+            scaling_mode=base_config.scaling_mode,
+        )
+
+        # Convert weight to MX Tensor
+        result = MXTensor.to_mx(
+            weight,
+            base_config.weight_dtype,
+            block_size=base_config.block_size,
+            kernel_preference=base_config.kernel_preference,
+            act_quant_kwargs=act_quant_kwargs,
+            is_swizzled_scales=True,
+            scaling_mode=base_config.scaling_mode,
+        )
     return result
 
 
