@@ -387,9 +387,10 @@ def main():
         "--model_args",
         f"pretrained={output_dir}",
         "--tasks",
-        "leaderboard_bbh",
+        # "leaderboard_bbh",
+        "arc_challenge,arc_easy,hellaswag,piqa,winogrande",
         "--num_fewshot",
-        "3",
+        "0",
         "--batch_size",
         "auto",
     ]
